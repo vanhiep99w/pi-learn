@@ -18,19 +18,22 @@ Ownership toàn bộ ở `packages/pi-learn-extensions/extensions/chatgpt-usage-
 
 | Command | Tác dụng |
 |---|---|
-| `/chatgpt-login` | OAuth openai-codex, lưu và activate account |
+| `/chatgpt-login` | Chọn OpenAI/Codex hoặc truyền `openai` hay `openai-codex`; lưu và kích hoạt account |
 | `/chatgpt-usage` | Hiện details, cho phép ready cache dưới 60 giây |
-| `/chatgpt-usage-refresh` | Force fetch details |
-| `/chatgpt-accounts` | Import current credential và liệt kê saved accounts |
+| `/chatgpt-usage-refresh` | Codex: force fetch; OpenAI: cập nhật thông tin phiên |
+| `/chatgpt-accounts` | Import OAuth hiện tại và liệt kê theo provider |
 | `/chatgpt-switch` | Chuyển vòng sang account tiếp theo; không có picker |
 | `/chatgpt-delete` | Picker + xác nhận xóa một hoặc tất cả |
 | `/chatgpt-logout` | Alias của delete, không mặc định xóa ngay |
 
-Mọi command của extension này yêu cầu `ctx.hasUI`. Usage chỉ chạy khi model provider chính xác là `openai-codex` hoặc `chatgpt`; command account không yêu cầu provider hiện tại là ChatGPT và không tự đổi model. API-key OpenAI không phải subscription OAuth.
+Các command cần `ctx.hasUI`, không tự đổi model. Switch/delete/alias tác động nhóm OpenAI khi model thuộc `openai`; còn lại dùng nhóm Codex như trước. API key không phải subscription; chuyển từ API key sang OAuth qua `/login openai` của Pi.
 
 ### Luồng usage và cache
 
-`session_start` → `updateVisibility()` → `fetchUsage()`; `model_select` và `agent_end` force refresh khi provider phù hợp. Interval 60 giây refresh global state khi active provider là ChatGPT. Rời provider xóa global state/status/widget.
+`session_start`, `model_select` và `agent_end` cập nhật theo provider. Đổi nhóm huỷ usage pending và bỏ cache/badge cũ. Provider khác không hiện usage.
+
+- `openai`: chỉ khi OAuth trực tiếp. `message_end` cộng `usage.totalTokens` của assistant OpenAI theo đăng ký OAuth, từ lúc mở phiên/reload. Không đọc lại lịch sử, không đổi token ra % quota, không gửi token OAuth trực tiếp tới Codex. Details dẫn tới [ChatGPT Usage](https://chatgpt.com/settings/usage) để xem hạn mức thật, kể cả giới hạn riêng của app.
+- `openai-codex` hoặc `chatgpt`: refresh khi chọn model, hết lượt và theo interval 60 giây. Các mô tả network/cache bên dưới áp dụng cho luồng này.
 
 `loadChatGptOauth()` tìm lần lượt OAuth openai-codex trong Pi store, chatgpt trong Pi store, rồi openai trong OpenCode store. Token sắp hết hạn trong 30 giây được refresh bằng POST `https://auth.openai.com/oauth/token`, persist về store nguồn; usage GET `https://chatgpt.com/backend-api/wham/usage` gửi Bearer và `ChatGPT-Account-Id` nếu có.
 
@@ -47,22 +50,23 @@ Credential record: type oauth, access, refresh, expires (mili giây), optional a
 Các path dưới đây chỉ mô tả **source contract**, không yêu cầu mở dữ liệu thật:
 
 - Pi store: `~/.pi/agent/auth.json`.
-- Saved accounts: `~/.pi/agent/chatgpt-usage-accounts.json`.
+- Saved accounts: `chatgpt-usage-accounts.json` (Codex cũ) và `chatgpt-openai-accounts.json` (OpenAI), trong `PI_CODING_AGENT_DIR` hoặc `~/.pi/agent`.
 - Fallback OpenCode: `$XDG_DATA_HOME/opencode/auth.json`, mặc định `~/.local/share/opencode/auth.json`.
 
-Login ưu tiên legacy `modelRegistry.authStorage.login`; fallback `modelRegistry.runtime.login(provider, "oauth", callbacks)`. Write/delete credential cũng qua legacy storage hoặc runtime credentials; runtime refresh dùng allowNetwork false. Read có fallback file; write activate không âm thầm fallback nếu runtime API thiếu. Browser mở bằng `xdg-open` best effort, URL/device code vẫn hiện để nhập thủ công.
+Login dùng legacy `modelRegistry.authStorage` hoặc `modelRegistry.runtime.login`. Với OpenAI, truyền `getDeviceId` từ SettingsManager của Pi, giữ `clientId` và `scopes` khi switch, refresh bằng OAuth adapter của provider. ID lưu nội bộ là SHA-256 của client ID do OpenAI cấp cho đăng ký; không có tên thì hiện nhãn ngắn. Đăng ký mới có thể thành mục mới dù cùng người dùng. Codex vẫn dùng accountId và refresh riêng.
 
-Switch import current openai-codex account, refresh saved token nếu cần, ghi credential openai-codex, cập nhật activeAccountId, reset cache rồi refresh usage. Không có account/chỉ một account thì notify. Delete active chọn account còn lại đầu tiên; hết account/xóa tất cả thì yêu cầu xóa credential openai-codex và chatgpt, reset cache/global. `removeProviderCredential()` có thể trả về mà không xóa nếu legacy storage thiếu cả remove/logout hoặc runtime thiếu credentials.delete; không nên coi thông báo delete là bằng chứng mọi host đã xóa credential. Delete không xóa OpenCode fallback: nếu fallback còn credential, usage có thể xuất hiện lại. Usage credential priority và active marker không phải cùng một nguồn dữ liệu tuyệt đối.
+Trước login/switch, lưu OAuth hiện tại. Switch kích hoạt account kế tiếp trong nhóm; runtime refresh với allowNetwork false. Delete active chọn account còn lại đầu tiên; hết account hoặc xoá tất cả chỉ xoá OAuth của nhóm đã chọn (Codex bao gồm alias chatgpt). Không xoá OpenCode fallback; usage có thể xuất hiện lại nếu fallback còn credential.
 
 Ghi file extension dùng lock `.lock` exclusive `wx`, tối đa 100 lần thử cách 50 ms, loại lock cũ hơn 30 giây, dọn lock trong finally. Tạo directory mode 0700, file 0600 và best-effort chmod; không mã hóa credential và không có cross-file transaction. `readJson()` nuốt read/parse error thành `{}`: không được suy ra store thật sự trống, và write sau đó có thể mất dữ liệu không parse được.
 
 ### Contract dùng chung với Aurora
 
-Producer `setGlobalUsage()` ghi `globalThis.__piChatGptUsageStatus`:
+Producer `setGlobalUsage()` (Codex) hoặc `showOpenAIUsage()` (OpenAI) ghi `globalThis.__piChatGptUsageStatus`:
 
 | Field | Contract |
 |---|---|
 | username | Optional; chỉ tên hiển thị, không token |
+| sessionTokens | Chỉ OpenAI: token Pi ghi nhận trong phiên theo đăng ký, không kèm window Codex |
 | fiveHour, weekly | Optional window: label, used, remaining, resetAt |
 | stale | true khi đang hiện snapshot sau fetch error |
 | updatedAt | snapshot fetchedAt, mili giây |
@@ -73,7 +77,7 @@ Shutdown kết thúc lifetime của instance, hủy OAuth/dialog signal và usag
 
 ### Lỗi và thay đổi an toàn
 
-Không OAuth: hướng dẫn login. HTTP usage/token lỗi, response thiếu window/token hoặc lock timeout: báo lỗi; details có thể hiện cached snapshot theo quy tắc trên. Không có bảo đảm remote endpoint ổn định hoặc tương thích mọi host version. Không log token/body OAuth; response token-refresh lỗi hiện có thể được đưa vào error message, nên không chia sẻ nguyên notification chưa rà soát.
+Không OAuth: hướng dẫn login. HTTP usage/token lỗi, response thiếu window/token hoặc lock timeout: báo lỗi; details có thể hiện cached snapshot theo quy tắc trên. Không có bảo đảm remote endpoint ổn định hoặc tương thích mọi host version. Không log token/body OAuth; không chia sẻ nguyên notification chưa rà soát.
 
 Khi sửa auth adapter, kiểm tra legacy/runtime path và account switch thật trong môi trường riêng được người dùng cho phép. `tests/chatgpt-usage/lifecycle.test.mjs` kiểm shutdown races, delete/alias/switch/login, pending usage và legacy/runtime adapters bằng dữ liệu giả; có thêm check invalidation với installed Pi runner. Không thay OAuth/network hoặc TUI reload thật; checklist ở [manual verification](../operations/testing-and-safety.md#chatgpt-usage-and-aurora).
 

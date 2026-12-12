@@ -74,7 +74,11 @@ Profile portable tại [`profiles/herdsman/`](profiles/herdsman/README.md) lưu 
 /chatgpt-logout
 ```
 
-Extension chỉ hiện status cho provider `openai-codex` hoặc `chatgpt`. Auth/account data được lưu local, không commit vào repository.
+`/chatgpt-login` cho chọn provider trên Pi hỗ trợ cả hai luồng, hoặc nhập trực tiếp `/chatgpt-login openai` hay `/chatgpt-login openai-codex`. Dùng `/model` để chọn model tương ứng. Nếu đã dùng `/login openai` → **Sign in with ChatGPT**, không cần đăng nhập lại.
+
+- `openai` (ChatGPT OAuth): Aurora hiển thị tổng token của tài khoản từ khi mở phiên hoặc reload. `/chatgpt-usage` kèm [trang hạn mức ChatGPT](https://chatgpt.com/settings/usage). Token phiên không phải % quota. API key không hiện badge này.
+- `openai-codex` hoặc `chatgpt`: xem % đã dùng và thời gian reset theo cửa sổ Codex.
+- `/chatgpt-accounts` liệt kê theo provider; chuyển và xoá chỉ trong nhóm của model hiện tại (mặc định Codex nếu đang dùng provider khác). Credential được lưu cục bộ, không commit vào repository.
 
 ## Aurora UI
 

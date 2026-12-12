@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,14 +10,24 @@ const TOKEN_URL = "https://auth.openai.com/oauth/token";
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CACHE_MS = 60_000;
 const REFRESH_SKEW_MS = 30_000;
-const CHATGPT_PROVIDERS = new Set(["openai-codex", "chatgpt"]);
+type Provider = "openai" | "openai-codex";
+const USAGE_SETTINGS = "https://chatgpt.com/settings/usage";
+const API_KEY_WARNING = "OpenAI đang dùng API key. Dùng /login openai để chuyển sang Sign in with ChatGPT.";
+
+function accountProvider(ctx: any): Provider {
+  return ctx.model?.provider === "openai" ? "openai" : "openai-codex";
+}
 const GLOBAL_USAGE_KEY = "__piChatGptUsageStatus";
+
+type ProviderCredential = Partial<AuthRecord> | { type: "api_key" };
 
 type AuthRecord = {
   type: "oauth";
   access: string;
   refresh: string;
   expires: number;
+  clientId?: string;
+  scopes?: string[];
   accountId?: string;
   username?: string;
 };
@@ -68,6 +79,7 @@ type UsageState =
   | { kind: "ready"; fetchedAt: number; snapshot: UsageSnapshot };
 
 type GlobalUsageStatus = {
+  sessionTokens?: number;
   username?: string;
   fiveHour?: Pick<UsageWindow, "label" | "used" | "remaining" | "resetAt">;
   weekly?: Pick<UsageWindow, "label" | "used" | "remaining" | "resetAt">;
@@ -116,7 +128,8 @@ class UsageSession {
   pending: Promise<UsageState | undefined> | undefined;
   timer: ReturnType<typeof setInterval> | undefined;
   readonly widgetTimers = new Set<ReturnType<typeof setTimeout>>();
-  activeIsChatGptProvider = false;
+  activeProvider?: Provider;
+  readonly tokens = new Map<string, number>();
 
   check() {
     this.lifetime.signal.throwIfAborted();
@@ -164,7 +177,7 @@ export default function (pi: ExtensionAPI) {
     session.check();
     if (session.timer) return;
     session.timer = setInterval(() => {
-      if (session.activeIsChatGptProvider) void session.run(() => refreshGlobalUsage(session, false));
+      if (session.activeProvider === "openai-codex") void session.run(() => refreshGlobalUsage(session, false));
     }, CACHE_MS);
   }));
 
@@ -172,17 +185,21 @@ export default function (pi: ExtensionAPI) {
     await updateVisibility(session, ctx, true);
   }));
 
+  pi.on("message_end", async ({ message }, ctx) => {
+    if (!ctx.hasUI || message.role !== "assistant" || message.provider !== "openai") return;
+    await session.run(() => showOpenAIUsage(session, ctx, false, message.usage.totalTokens));
+  });
+
   pi.on("agent_end", whenActive(async (ctx) => {
-    const isChatGpt = isChatGptProvider(ctx);
-    session.activeIsChatGptProvider = isChatGpt;
-    if (isChatGpt) await updateStatus(session, ctx, true, isChatGpt);
+    if (session.activeProvider) await updateVisibility(session, ctx, true);
   }));
 
   pi.on("session_shutdown", async (_event, ctx) => {
     if (session.lifetime.signal.aborted) return;
     session.lifetime.abort();
     session.resetUsage();
-    session.activeIsChatGptProvider = false;
+    session.activeProvider = undefined;
+    session.tokens.clear();
     if (session.timer) clearInterval(session.timer);
     session.timer = undefined;
     for (const timeout of session.widgetTimers) clearTimeout(timeout);
@@ -193,35 +210,44 @@ export default function (pi: ExtensionAPI) {
     ctx.ui?.setWidget(STATUS_ID, undefined);
   });
 
-  pi.registerCommand("chatgpt-usage", {
-    description: "Hiển thị ChatGPT Plus/Pro usage hiện tại",
-    handler: whenActive(async (ctx) => {
-      if (!isChatGptProvider(ctx)) {
-        ctx.ui.notify("ChatGPT usage chỉ hiện khi model provider là openai-codex/chatgpt.", "info");
-        return;
-      }
-      await showDetails(session, ctx, false);
-    }),
-  });
-
-  pi.registerCommand("chatgpt-usage-refresh", {
-    description: "Refresh ChatGPT Plus/Pro usage",
-    handler: whenActive(async (ctx) => {
-      if (!isChatGptProvider(ctx)) {
-        ctx.ui.notify("Không refresh: provider hiện tại không phải ChatGPT subscription.", "info");
-        return;
-      }
-      await showDetails(session, ctx, true);
-    }),
-  });
+  for (const force of [false, true]) {
+    pi.registerCommand(force ? "chatgpt-usage-refresh" : "chatgpt-usage", {
+      description: force ? "Refresh ChatGPT usage" : "Hiển thị ChatGPT usage",
+      handler: whenActive(async (ctx) => {
+        if (ctx.model?.provider === "openai") return showOpenAIUsage(session, ctx, true);
+        if (!isCodex(ctx)) {
+          ctx.ui.notify("Chọn model openai, openai-codex hoặc chatgpt để xem usage.", "info");
+          return;
+        }
+        await showDetails(session, ctx, force);
+      }),
+    });
+  }
 
   pi.registerCommand("chatgpt-login", {
-    description: "Login thêm một tài khoản ChatGPT Plus/Pro và lưu vào danh sách",
-    handler: whenActive((ctx) => loginChatGptAccount(session, pi, ctx)),
+    description: "Đăng nhập ChatGPT [openai | openai-codex]",
+    handler: async (args, ctx) => session.run(async () => {
+      if (!ctx.hasUI) return;
+      let provider = args.trim();
+      if (!provider) {
+        const options = ["OpenAI — Sign in with ChatGPT", "Codex — ChatGPT"];
+        if (getModelRuntime(ctx)?.getProvider?.("openai")?.auth?.oauth) {
+          const choice = await session.wait(ctx.ui.select("Đăng nhập ChatGPT", options, { signal: session.lifetime.signal }));
+          session.check();
+          if (!choice) return;
+          provider = choice === options[0] ? "openai" : "openai-codex";
+        } else provider = accountProvider(ctx);
+      }
+      if (provider !== "openai" && provider !== "openai-codex") {
+        ctx.ui.notify("Dùng /chatgpt-login openai hoặc /chatgpt-login openai-codex.", "error");
+        return;
+      }
+      await loginChatGptAccount(session, pi, ctx, provider);
+    }),
   });
 
   pi.registerCommand("chatgpt-switch", {
-    description: "Chuyển sang tài khoản ChatGPT tiếp theo đã lưu",
+    description: "Chuyển account trong provider hiện tại",
     handler: whenActive((ctx) => switchChatGptAccount(session, ctx)),
   });
 
@@ -231,7 +257,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("chatgpt-delete", {
-    description: "Xoá một hoặc tất cả tài khoản ChatGPT đã lưu",
+    description: "Xoá một hoặc tất cả tài khoản trong provider hiện tại",
     handler: whenActive((ctx) => deleteChatGptAccount(session, ctx)),
   });
 
@@ -241,34 +267,61 @@ export default function (pi: ExtensionAPI) {
   });
 }
 
-async function updateVisibility(session: UsageSession, ctx: any, force = false) {
-  const ui = ctx.ui;
-  const isChatGpt = isChatGptProvider(ctx);
-  session.activeIsChatGptProvider = isChatGpt;
-
-  if (!isChatGpt) {
+// The direct ChatGPT grant is for inference, not Codex's wham/usage endpoint.
+// Count only assistant responses observed under this OAuth registration.
+async function showOpenAIUsage(session: UsageSession, ctx: any, details: boolean, increment = 0) {
+  const signal = session.usage.signal;
+  const credential = await session.wait(readProviderCredential(ctx, "openai"));
+  session.check();
+  if (signal.aborted || ctx.model?.provider !== "openai") return;
+  const account = accountFromCredential(credential, "openai");
+  if (!account || ctx.modelRegistry?.isUsingOAuth?.(ctx.model) === false) {
     clearGlobalUsage();
-    ui?.setStatus(STATUS_ID, undefined);
-    ui?.setWidget(STATUS_ID, undefined);
+    if (details) ctx.ui.notify("Cần Sign in with ChatGPT (/login openai). API key không có usage ChatGPT.", "info");
     return;
   }
-  await session.wait(updateStatus(session, ctx, force, isChatGpt, ui));
-  session.check();
+
+  const total = (session.tokens.get(account.accountId) ?? 0) + increment;
+  session.tokens.set(account.accountId, total);
+  const username = accountDisplayName(account);
+  (globalThis as any)[GLOBAL_USAGE_KEY] = {
+    username, sessionTokens: total, updatedAt: Date.now(),
+  } satisfies GlobalUsageStatus;
+  if (!details) return;
+
+  const ui = ctx.ui;
+  ui.setWidget(STATUS_ID, [
+    ui.theme.fg("accent", ui.theme.bold("ChatGPT · OpenAI")),
+    "Account: " + username,
+    "Token Pi ghi nhận từ khi mở phiên hoặc reload: " + total.toLocaleString("en-US"),
+    "Đây không phải hạn mức gói. Xem % và thời gian reset tại:",
+    USAGE_SETTINGS,
+  ], { placement: "belowEditor" });
+  hideWidgetLater(session, ui);
 }
 
-async function updateStatus(session: UsageSession, ctx: any, force = false, isChatGpt = isChatGptProvider(ctx), ui = ctx.ui) {
-  if (!isChatGpt) {
+function isCodex(ctx: any) {
+  return ctx.model?.provider === "openai-codex" || ctx.model?.provider === "chatgpt";
+}
+
+async function updateVisibility(session: UsageSession, ctx: any, force = false) {
+  const provider = ctx.model?.provider === "openai" ? "openai" : isCodex(ctx) ? "openai-codex" : undefined;
+  const ui = ctx.ui;
+  if (session.activeProvider !== provider || !provider) {
+    session.resetUsage();
+    session.activeProvider = provider;
     clearGlobalUsage();
     ui?.setStatus(STATUS_ID, undefined);
     ui?.setWidget(STATUS_ID, undefined);
-    return;
   }
+  if (!provider) return;
+  if (provider === "openai") return showOpenAIUsage(session, ctx, false);
 
   const usageSignal = session.usage.signal;
   const state = await session.wait(fetchUsage(session, force));
   session.check();
   if (!state || usageSignal.aborted) return;
-  if (!session.activeIsChatGptProvider) {
+  if (session.activeProvider !== "openai-codex") {
     clearGlobalUsage();
     return;
   }
@@ -284,7 +337,7 @@ async function refreshGlobalUsage(session: UsageSession, force = false) {
   const usageSignal = session.usage.signal;
   const state = await session.wait(fetchUsage(session, force));
   session.check();
-  if (state && !usageSignal.aborted && session.activeIsChatGptProvider) applyUsageState(state);
+  if (state && !usageSignal.aborted && session.activeProvider === "openai-codex") applyUsageState(state);
 }
 
 function applyUsageState(state: UsageState) {
@@ -314,15 +367,6 @@ function hideWidgetLater(session: UsageSession, ui: any) {
     if (!session.lifetime.signal.aborted) ui.setWidget(STATUS_ID, undefined);
   }, 12_000);
   session.widgetTimers.add(timeout);
-}
-
-function isChatGptProvider(ctx: any) {
-  try {
-    const provider = ctx.model?.provider;
-    return typeof provider === "string" && CHATGPT_PROVIDERS.has(provider);
-  } catch {
-    return false;
-  }
 }
 
 async function fetchUsage(session: UsageSession, force = false): Promise<UsageState | undefined> {
@@ -382,7 +426,12 @@ async function readUsage(signal: AbortSignal): Promise<UsageState> {
   };
 }
 
-async function loginChatGptAccount(session: UsageSession, pi: ExtensionAPI, ctx: any) {
+async function loginChatGptAccount(session: UsageSession, pi: ExtensionAPI, ctx: any, provider: Provider) {
+  // Preserve the current registration (including any rotated refresh token)
+  // before native login replaces the provider's one credential.
+  const current = await session.wait(importCurrentAuthIntoAccounts(session, ctx, provider));
+  session.check();
+  if (current === "api_key") return ctx.ui.notify(API_KEY_WARNING, "warning");
   ctx.ui.notify("Đang mở trình duyệt để login ChatGPT. Nếu muốn thêm account khác, hãy chọn đúng account trong browser hoặc logout ChatGPT trước.", "info");
 
   const manualInputController = new AbortController();
@@ -390,20 +439,21 @@ async function loginChatGptAccount(session: UsageSession, pi: ExtensionAPI, ctx:
   session.lifetime.signal.addEventListener("abort", abortLogin, { once: true });
 
   try {
-    const credential = await session.wait(loginProviderOauth(session, pi, ctx, "openai-codex", manualInputController));
+    const credential = await session.wait(loginProviderOauth(session, pi, ctx, provider, manualInputController));
     session.check();
-    const account = accountFromCredential(credential);
+    const account = accountFromCredential(credential, provider);
     if (!account) {
-      ctx.ui.notify("Login xong nhưng không đọc được credential openai-codex.", "error");
+      ctx.ui.notify(`Không đọc được credential OAuth của ${provider}.`, "error");
       return;
     }
 
-    await session.wait(upsertStoredAccount(account, true));
+    await session.wait(upsertStoredAccount(account, true, provider));
     session.check();
     session.resetUsage();
-    await session.wait(updateStatus(session, ctx, true));
+    clearGlobalUsage();
+    await session.wait(updateVisibility(session, ctx, true));
     session.check();
-    ctx.ui.notify(`✓ Đã lưu và chuyển sang ChatGPT account: ${account.username || account.accountId}`, "info");
+    ctx.ui.notify(`✓ Đã lưu ${provider}: ${accountDisplayName(account)}${ctx.model?.provider === provider ? "" : " · Chọn model bằng /model"}`, "info");
   } catch (error) {
     if (!session.lifetime.signal.aborted) ctx.ui.notify(`Login ChatGPT lỗi: ${errorMessage(error)}`, "error");
   } finally {
@@ -419,7 +469,7 @@ async function loginProviderOauth(
   ctx: any,
   provider: string,
   controller: AbortController,
-): Promise<Partial<AuthRecord> | undefined> {
+): Promise<ProviderCredential | undefined> {
   const legacyStorage = ctx.modelRegistry?.authStorage;
   if (typeof legacyStorage?.login === "function") {
     await session.wait(legacyStorage.login(provider, {
@@ -466,6 +516,17 @@ async function loginProviderOauth(
     throw new Error("Phiên bản Pi hiện tại không cung cấp API quản lý OAuth tương thích.");
   }
 
+  // Match Pi's /login: direct OAuth requires the stable installation UUID.
+  let getDeviceId: (() => string) | undefined;
+  if (provider === "openai") {
+    const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
+    session.check();
+    const settings = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: false });
+    const id = settings.getOrCreateDeviceId();
+    await session.wait(settings.flush());
+    session.check();
+    getDeviceId = () => id;
+  }
   return runtime.login(provider, "oauth", {
     signal: controller.signal,
     prompt: async (prompt: AuthPromptCompat) => {
@@ -476,7 +537,7 @@ async function loginProviderOauth(
         const labels = options.map((option) => option.description
           ? `${option.label} — ${option.description}`
           : option.label);
-        const selected = await session.wait(ctx.ui.select(prompt.message, labels, { signal }));
+        const selected = await session.wait<string | undefined>(ctx.ui.select(prompt.message, labels, { signal }));
         signal.throwIfAborted();
         const index = selected === undefined ? -1 : labels.indexOf(selected);
         if (index < 0) throw new Error("Đã huỷ đăng nhập ChatGPT.");
@@ -503,7 +564,7 @@ async function loginProviderOauth(
         });
       }
     },
-  }) as Promise<Partial<AuthRecord>>;
+  }, { getDeviceId }) as Promise<ProviderCredential>;
 }
 
 function showAuthUrl(pi: ExtensionAPI, ctx: any, url: string, instructions?: string) {
@@ -531,18 +592,18 @@ function getModelRuntime(ctx: any): any {
   return ctx.modelRegistry?.runtime;
 }
 
-async function readProviderCredential(ctx: any, provider: string): Promise<Partial<AuthRecord> | undefined> {
+async function readProviderCredential(ctx: any, provider: string): Promise<ProviderCredential | undefined> {
   const legacyStorage = ctx.modelRegistry?.authStorage;
   if (typeof legacyStorage?.get === "function") {
-    return legacyStorage.get(provider) as Partial<AuthRecord> | undefined;
+    return legacyStorage.get(provider) as ProviderCredential | undefined;
   }
 
   const runtime = getModelRuntime(ctx);
   if (typeof runtime?.credentials?.read === "function") {
-    return await runtime.credentials.read(provider) as Partial<AuthRecord> | undefined;
+    return await runtime.credentials.read(provider) as ProviderCredential | undefined;
   }
 
-  return (await readJson(piAuthPath()))[provider] as Partial<AuthRecord> | undefined;
+  return (await readJson(piAuthPath()))[provider] as ProviderCredential | undefined;
 }
 
 async function writeProviderCredential(session: UsageSession, ctx: any, provider: string, credential: AuthRecord) {
@@ -564,64 +625,53 @@ async function writeProviderCredential(session: UsageSession, ctx: any, provider
 }
 
 async function switchChatGptAccount(session: UsageSession, ctx: any) {
-  await session.wait(importCurrentAuthIntoAccounts(session, ctx));
+  const provider = accountProvider(ctx);
+  const current = await session.wait(importCurrentAuthIntoAccounts(session, ctx, provider));
   session.check();
-
-  const store = await session.wait(loadAccountsStore());
+  if (current === "api_key") return ctx.ui.notify(API_KEY_WARNING, "warning");
+  const { accounts } = await session.wait(loadAccountsStore(provider));
   session.check();
-  if (store.accounts.length === 0) {
-    ctx.ui.notify("Chưa có account nào. Dùng /chatgpt-login để thêm account.", "info");
+  if (!accounts.length) {
+    ctx.ui.notify("Chưa có account " + provider + ". Dùng /chatgpt-login để thêm account.", "info");
     return;
   }
-  if (store.accounts.length === 1) {
-    ctx.ui.notify(`Chỉ có 1 account: ${accountDisplayName(store.accounts[0])}. Dùng /chatgpt-login để thêm account khác.`, "info");
+  if (accounts.length === 1 && current === accounts[0].accountId) {
+    ctx.ui.notify("Chỉ có 1 account " + provider + ": " + accountDisplayName(accounts[0]), "info");
     return;
   }
-
-  const current = accountFromCredential(await session.wait(readProviderCredential(ctx, "openai-codex")));
+  const index = (accounts.findIndex((account) => account.accountId === current) + 1) % accounts.length;
+  await session.wait(activateStoredAccount(session, ctx, provider, accounts[index]));
   session.check();
-  const currentId = current?.accountId || store.activeAccountId;
-  const currentIndex = Math.max(0, store.accounts.findIndex((account) => account.accountId === currentId));
-  const next = store.accounts[(currentIndex + 1) % store.accounts.length];
-
-  await session.wait(activateStoredAccount(session, ctx, next));
-  session.check();
-  ctx.ui.notify(`↻ ChatGPT account: ${accountDisplayName(next)} (${currentIndex + 2 > store.accounts.length ? 1 : currentIndex + 2}/${store.accounts.length})`, "info");
+  ctx.ui.notify(`↻ ${provider}: ${accountDisplayName(accounts[index])} (${index + 1}/${accounts.length})`, "info");
 }
 
 async function showChatGptAccounts(session: UsageSession, ctx: any) {
-  await session.wait(importCurrentAuthIntoAccounts(session, ctx));
-  session.check();
-  const store = await session.wait(loadAccountsStore());
-  session.check();
-  const active = accountFromCredential(await session.wait(readProviderCredential(ctx, "openai-codex")));
-  session.check();
-  const activeId = active?.accountId || store.activeAccountId;
-
-  if (store.accounts.length === 0) {
-    ctx.ui.notify("Chưa có account nào. Dùng /chatgpt-login để thêm account.", "info");
-    return;
-  }
-
-  const lines = [ctx.ui.theme.fg("accent", ctx.ui.theme.bold("ChatGPT accounts"))];
-  store.accounts.forEach((account, index) => {
-    const marker = account.accountId === activeId ? "●" : "○";
-    lines.push(`${ctx.ui.theme.fg(account.accountId === activeId ? "success" : "muted", marker)} ${index + 1}. ${accountDisplayName(account)}`);
-  });
-  lines.push(ctx.ui.theme.fg("dim", "Dùng /chatgpt-switch để chuyển account, /chatgpt-delete để xoá account."));
   const ui = ctx.ui;
+  const lines: string[] = [];
+  for (const provider of ["openai", "openai-codex"] as const) {
+    const active = await session.wait(importCurrentAuthIntoAccounts(session, ctx, provider));
+    session.check();
+    const { accounts } = await session.wait(loadAccountsStore(provider));
+    session.check();
+    if (!accounts.length) continue;
+    lines.push(ui.theme.fg("accent", ui.theme.bold(provider)));
+    for (const account of accounts) {
+      const selected = account.accountId === active;
+      lines.push(ui.theme.fg(selected ? "success" : "muted", selected ? "● " : "○ ") + accountDisplayName(account));
+    }
+  }
+  if (!lines.length) return ui.notify("Chưa có account. Dùng /chatgpt-login để thêm account.", "info");
+  lines.push(ui.theme.fg("dim", "Chuyển/xoá theo provider của model: " + accountProvider(ctx)));
   ui.setWidget(STATUS_ID, lines, { placement: "belowEditor" });
   hideWidgetLater(session, ui);
 }
 
 async function deleteChatGptAccount(session: UsageSession, ctx: any) {
-  await session.wait(importCurrentAuthIntoAccounts(session, ctx));
+  const provider = accountProvider(ctx);
+  const activeId = await session.wait(importCurrentAuthIntoAccounts(session, ctx, provider));
   session.check();
-  const store = await session.wait(loadAccountsStore());
+  const store = await session.wait(loadAccountsStore(provider));
   session.check();
-  const active = accountFromCredential(await session.wait(readProviderCredential(ctx, "openai-codex")));
-  session.check();
-  const activeId = active?.accountId || store.activeAccountId;
 
   if (store.accounts.length === 0) {
     ctx.ui.notify("Chưa có account nào để xoá.", "info");
@@ -637,12 +687,12 @@ async function deleteChatGptAccount(session: UsageSession, ctx: any) {
     allChoice,
   ];
 
-  const chosen = await session.wait(ctx.ui.select("Chọn ChatGPT account cần xoá:", choices, { signal: session.lifetime.signal }));
+  const chosen = await session.wait<string | undefined>(ctx.ui.select(`Chọn account ${provider} cần xoá:`, choices, { signal: session.lifetime.signal }));
   session.check();
   if (!chosen) return;
 
   const confirm = await session.wait(ctx.ui.select(
-    chosen === allChoice ? "Xác nhận xoá tất cả ChatGPT accounts đã lưu?" : `Xác nhận xoá ${chosen}?`,
+    chosen === allChoice ? `Xác nhận xoá tất cả accounts ${provider} đã lưu?` : `Xác nhận xoá ${chosen}?`,
     ["Không", "Có"],
     { signal: session.lifetime.signal },
   ));
@@ -650,17 +700,15 @@ async function deleteChatGptAccount(session: UsageSession, ctx: any) {
   if (confirm !== "Có") return;
 
   if (chosen === allChoice) {
-    await session.wait(clearStoredAccounts());
+    await session.wait(clearStoredAccounts(provider));
     session.check();
-    await session.wait(removeProviderCredential(session, ctx, "openai-codex"));
-    session.check();
-    await session.wait(removeProviderCredential(session, ctx, "chatgpt"));
+    if (activeId !== "api_key") await session.wait(removeSubscription(session, ctx, provider));
     session.check();
     session.resetUsage();
     clearGlobalUsage();
     ctx.ui?.setStatus(STATUS_ID, undefined);
     ctx.ui?.setWidget(STATUS_ID, undefined);
-    ctx.ui.notify("✓ Đã xoá tất cả ChatGPT accounts đã lưu.", "info");
+    ctx.ui.notify("✓ Đã xoá tất cả accounts " + provider + ".", "info");
     return;
   }
 
@@ -669,19 +717,17 @@ async function deleteChatGptAccount(session: UsageSession, ctx: any) {
   if (!selected) return;
 
   const deletedWasActive = selected.accountId === activeId;
-  const remaining = await session.wait(removeStoredAccount(selected.accountId));
+  const remaining = await session.wait(removeStoredAccount(selected.accountId, provider));
   session.check();
 
   if (deletedWasActive) {
     const next = remaining.accounts[0];
     if (next) {
-      await session.wait(activateStoredAccount(session, ctx, next));
+      await session.wait(activateStoredAccount(session, ctx, provider, next));
       session.check();
       ctx.ui.notify(`✓ Đã xoá ${accountDisplayName(selected)}. Active account mới: ${accountDisplayName(next)}.`, "info");
     } else {
-      await session.wait(removeProviderCredential(session, ctx, "openai-codex"));
-      session.check();
-      await session.wait(removeProviderCredential(session, ctx, "chatgpt"));
+      await session.wait(removeSubscription(session, ctx, provider));
       session.check();
       session.resetUsage();
       clearGlobalUsage();
@@ -693,24 +739,36 @@ async function deleteChatGptAccount(session: UsageSession, ctx: any) {
   }
 }
 
-async function activateStoredAccount(session: UsageSession, ctx: any, account: StoredChatGptAccount) {
-  const fresh = await session.wait(ensureFreshStoredAccount(account));
+async function activateStoredAccount(session: UsageSession, ctx: any, provider: Provider, account: StoredChatGptAccount) {
+  let fresh = account;
+  if (provider === "openai") {
+    if (account.expires <= Date.now() + REFRESH_SKEW_MS) {
+      const oauth = getModelRuntime(ctx)?.getProvider?.(provider)?.auth?.oauth;
+      if (!oauth?.refresh) throw new Error("Pi không hỗ trợ refresh OpenAI. Dùng /login openai.");
+      const credential = await session.wait<AuthRecord>(oauth.refresh(account, session.lifetime.signal));
+      session.check();
+      if (credential.clientId !== account.clientId) throw new Error("OpenAI trả về client ID khác.");
+      fresh = { ...account, ...credential };
+      await session.wait(upsertStoredAccount(fresh, false, provider));
+    }
+  } else {
+    fresh = await session.wait(ensureFreshStoredAccount(account));
+  }
   session.check();
-  await session.wait(writeProviderCredential(session, ctx, "openai-codex", {
+  await session.wait(writeProviderCredential(session, ctx, provider, {
     type: "oauth",
     access: fresh.access,
     refresh: fresh.refresh,
     expires: fresh.expires,
-    accountId: fresh.accountId,
-    username: fresh.username,
+    ...(provider === "openai" ? { clientId: fresh.clientId, scopes: fresh.scopes }
+      : { accountId: fresh.accountId, username: fresh.username }),
   }));
   session.check();
-
-  await session.wait(markActiveAccount(fresh.accountId));
+  await session.wait(markActiveAccount(fresh.accountId, provider));
   session.check();
   session.resetUsage();
-  await session.wait(updateStatus(session, ctx, true));
-  session.check();
+  clearGlobalUsage();
+  await session.wait(updateVisibility(session, ctx, true));
 }
 
 async function loadChatGptOauth(): Promise<LoadedAuth | undefined> {
@@ -774,18 +832,24 @@ async function ensureFreshAuth(
   await mergeJsonLocked(storePath, { [providerKey]: { ...next } });
 
   if (providerKey !== "openai" && next.accountId) {
-    await upsertStoredAccount(toStoredAccount(next), false);
+    await upsertStoredAccount(toStoredAccount(next), false, "openai-codex");
   }
 
   return { source, providerKey, auth: next };
 }
 
-function accountFromCredential(credential: Partial<AuthRecord> | undefined): StoredChatGptAccount | undefined {
+function accountFromCredential(credential: ProviderCredential | undefined, provider: Provider): StoredChatGptAccount | undefined {
   if (!credential || credential.type !== "oauth" || !credential.access || !credential.refresh) return;
-  const accountId = credential.accountId || extractAccountId(credential.access);
+  // Direct grants can be opaque. The issued client ID is stable across refreshes;
+  // never display the ID or derive a label from the access/refresh token.
+  if (provider === "openai" && !credential.clientId) return;
+  const accountId = provider === "openai"
+    ? createHash("sha256").update(credential.clientId!).digest("hex")
+    : credential.accountId || extractAccountId(credential.access);
   if (!accountId) return;
   return toStoredAccount({
     type: "oauth",
+    ...(provider === "openai" ? { clientId: credential.clientId, scopes: credential.scopes } : {}),
     access: credential.access,
     refresh: credential.refresh,
     expires: typeof credential.expires === "number" ? credential.expires : 0,
@@ -805,14 +869,17 @@ function toStoredAccount(auth: AuthRecord): StoredChatGptAccount {
   };
 }
 
-async function importCurrentAuthIntoAccounts(session: UsageSession, ctx: any) {
-  const current = accountFromCredential(await session.wait(readProviderCredential(ctx, "openai-codex")));
+async function importCurrentAuthIntoAccounts(session: UsageSession, ctx: any, provider: Provider) {
+  const credential = await session.wait(readProviderCredential(ctx, provider));
   session.check();
-  if (current) await session.wait(upsertStoredAccount(current, true));
+  if (credential && credential.type !== "oauth") return "api_key";
+  const current = accountFromCredential(credential, provider);
+  if (current) await session.wait(upsertStoredAccount(current, true, provider));
+  return current?.accountId;
 }
 
-async function upsertStoredAccount(account: StoredChatGptAccount, makeActive: boolean) {
-  await updateAccountsStoreLocked((store) => {
+async function upsertStoredAccount(account: StoredChatGptAccount, makeActive: boolean, provider: Provider) {
+  await updateAccountsStoreLocked(provider, (store) => {
     const index = store.accounts.findIndex((item) => item.accountId === account.accountId);
     const previous = index >= 0 ? store.accounts[index] : undefined;
     const next: StoredChatGptAccount = {
@@ -828,17 +895,17 @@ async function upsertStoredAccount(account: StoredChatGptAccount, makeActive: bo
   });
 }
 
-async function markActiveAccount(accountId: string) {
-  await updateAccountsStoreLocked((store) => {
+async function markActiveAccount(accountId: string, provider: Provider) {
+  await updateAccountsStoreLocked(provider, (store) => {
     store.activeAccountId = accountId;
     const account = store.accounts.find((item) => item.accountId === accountId);
     if (account) account.lastUsedAt = Date.now();
   });
 }
 
-async function removeStoredAccount(accountId: string): Promise<StoredAccountsFile> {
+async function removeStoredAccount(accountId: string, provider: Provider): Promise<StoredAccountsFile> {
   let nextStore: StoredAccountsFile = { accounts: [] };
-  await updateAccountsStoreLocked((store) => {
+  await updateAccountsStoreLocked(provider, (store) => {
     store.accounts = store.accounts.filter((item) => item.accountId !== accountId);
     if (store.activeAccountId === accountId) store.activeAccountId = store.accounts[0]?.accountId;
     nextStore = {
@@ -849,11 +916,17 @@ async function removeStoredAccount(accountId: string): Promise<StoredAccountsFil
   return nextStore;
 }
 
-async function clearStoredAccounts() {
-  await updateAccountsStoreLocked((store) => {
+async function clearStoredAccounts(provider: Provider) {
+  await updateAccountsStoreLocked(provider, (store) => {
     store.activeAccountId = undefined;
     store.accounts = [];
   });
+}
+
+async function removeSubscription(session: UsageSession, ctx: any, provider: Provider) {
+  await session.wait(removeProviderCredential(session, ctx, provider));
+  session.check();
+  if (provider === "openai-codex") await session.wait(removeProviderCredential(session, ctx, "chatgpt"));
 }
 
 async function removeProviderCredential(session: UsageSession, ctx: any, provider: string) {
@@ -884,27 +957,30 @@ async function ensureFreshStoredAccount(account: StoredChatGptAccount): Promise<
     username: extractUsername(refreshed.access) || account.username,
     lastUsedAt: Date.now(),
   };
-  await upsertStoredAccount(next, true);
+  await upsertStoredAccount(next, true, "openai-codex");
   return next;
 }
 
-async function loadAccountsStore(): Promise<StoredAccountsFile> {
-  const raw = await readJson(accountsPath());
+async function loadAccountsStore(provider: Provider): Promise<StoredAccountsFile> {
+  const raw = await readJson(accountsPath(provider));
   const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
   return {
     activeAccountId: typeof raw.activeAccountId === "string" ? raw.activeAccountId : undefined,
     accounts: accounts
-      .map((item) => accountFromStoredValue(item))
+      .map((item) => accountFromStoredValue(item, provider))
       .filter((item): item is StoredChatGptAccount => Boolean(item)),
   };
 }
 
-function accountFromStoredValue(value: unknown): StoredChatGptAccount | undefined {
+function accountFromStoredValue(value: unknown, provider: Provider): StoredChatGptAccount | undefined {
   if (!value || typeof value !== "object") return;
   const item = value as Partial<StoredChatGptAccount>;
+  if ((provider === "openai") !== Boolean(item.clientId)) return;
   if (item.type !== "oauth" || !item.access || !item.refresh || !item.accountId) return;
   return {
     type: "oauth",
+    clientId: item.clientId,
+    scopes: item.scopes,
     access: item.access,
     refresh: item.refresh,
     expires: typeof item.expires === "number" ? item.expires : 0,
@@ -916,17 +992,10 @@ function accountFromStoredValue(value: unknown): StoredChatGptAccount | undefine
   };
 }
 
-async function updateAccountsStoreLocked(mutator: (store: StoredAccountsFile) => void) {
-  const file = accountsPath();
+async function updateAccountsStoreLocked(provider: Provider, mutator: (store: StoredAccountsFile) => void) {
+  const file = accountsPath(provider);
   await withFileLock(file, async () => {
-    const raw = await readJson(file);
-    const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
-    const store: StoredAccountsFile = {
-      activeAccountId: typeof raw.activeAccountId === "string" ? raw.activeAccountId : undefined,
-      accounts: accounts
-        .map((item) => accountFromStoredValue(item))
-        .filter((item): item is StoredChatGptAccount => Boolean(item)),
-    };
+    const store = await loadAccountsStore(provider);
     mutator(store);
     await fs.writeFile(file, JSON.stringify(store, null, 2), { mode: 0o600 });
     await fs.chmod(file, 0o600).catch(() => undefined);
@@ -934,7 +1003,7 @@ async function updateAccountsStoreLocked(mutator: (store: StoredAccountsFile) =>
 }
 
 function accountDisplayName(account: StoredChatGptAccount) {
-  return account.label || account.username || account.accountId;
+  return account.label || account.username || (account.clientId ? "GPT-" + account.accountId.slice(0, 6) : account.accountId);
 }
 
 async function refreshAccessToken(refreshToken: string): Promise<Omit<AuthRecord, "type" | "username">> {
@@ -949,8 +1018,7 @@ async function refreshAccessToken(refreshToken: string): Promise<Omit<AuthRecord
   });
 
   if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    throw new Error(`token refresh failed: ${response.status}${text ? ` ${text}` : ""}`);
+    throw new Error(`token refresh failed: ${response.status}`);
   }
 
   const json = (await response.json()) as {
@@ -1031,11 +1099,12 @@ function sleep(ms: number) {
 }
 
 function piAuthPath() {
-  return path.join(os.homedir(), ".pi", "agent", "auth.json");
+  return path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "auth.json");
 }
 
-function accountsPath() {
-  return path.join(os.homedir(), ".pi", "agent", "chatgpt-usage-accounts.json");
+function accountsPath(provider: Provider) {
+  const filename = provider === "openai" ? "chatgpt-openai-accounts.json" : "chatgpt-usage-accounts.json";
+  return path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), filename);
 }
 
 function openCodeAuthPath() {

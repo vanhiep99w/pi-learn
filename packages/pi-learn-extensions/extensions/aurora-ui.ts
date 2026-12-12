@@ -512,6 +512,7 @@ type ChatGptUsageWindow = {
 
 type ChatGptUsageStatus = {
   username?: string;
+  sessionTokens?: number;
   fiveHour?: ChatGptUsageWindow;
   weekly?: ChatGptUsageWindow;
   stale?: boolean;
@@ -522,12 +523,17 @@ function getChatGptUsageBadge(t: any): { raw: string; styled: string } | undefin
   const status = (globalThis as any).__piChatGptUsageStatus as ChatGptUsageStatus | undefined;
   if (!status) return;
 
+  const title = status.sessionTokens === undefined ? "Codex" : "ChatGPT";
   const chunks: { raw: string; styled: string }[] = [
-    { raw: "ChatGPT", styled: t.fg("accent", "ChatGPT") },
+    { raw: title, styled: t.fg("accent", title) },
   ];
 
   const user = compactUsername(status.username, 10);
   if (user) chunks.push({ raw: user, styled: t.fg("muted", user) });
+  if (status.sessionTokens !== undefined) {
+    const tokens = `Phiên: ${status.sessionTokens.toLocaleString("en-US")} tokens`;
+    chunks.push({ raw: tokens, styled: t.fg("muted", tokens) });
+  }
   if (status.fiveHour) chunks.push(formatUsageWindowBadge(t, status.fiveHour, "5h"));
   if (status.weekly) chunks.push(formatUsageWindowBadge(t, status.weekly, "wk"));
   if (status.stale) chunks.push({ raw: "cached", styled: t.fg("warning", "cached") });

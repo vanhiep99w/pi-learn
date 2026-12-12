@@ -10,7 +10,7 @@ source-paths: [packages/pi-learn-extensions/extensions/chatgpt-usage-status/]
 
 ## Trách nhiệm và ranh giới
 
-Module sở hữu commands đăng nhập/chọn/xóa tài khoản, adapter credential, cache usage và producer trạng thái hiển thị. Luồng usage chỉ hoạt động với provider `openai-codex` hoặc `chatgpt`; account commands cần UI nhưng không bị provider gate này. Module không phải bộ đếm token/cost của Pi và không sở hữu footer Aurora.
+Module sở hữu commands đăng nhập/chọn/xóa tài khoản, adapter credential, cache usage và producer trạng thái hiển thị. Với `openai` đăng nhập ChatGPT, module đếm token assistant theo đăng ký từ khi mở phiên/reload, không suy ra quota. Với `openai-codex` hoặc `chatgpt`, module hiển thị cửa sổ quota Codex. Không quản lý chi phí Pi hoặc footer Aurora.
 
 Source owner là `packages/pi-learn-extensions/extensions/chatgpt-usage-status/index.ts`. [Catalog usage](../../extensions/catalog.md#chatgpt-usage-status) giữ command table và chi tiết OAuth/account/cache; không tách hay chuyển owner đó sang spec này.
 
@@ -20,7 +20,7 @@ Source owner là `packages/pi-learn-extensions/extensions/chatgpt-usage-status/i
 |---|---|
 | Session/model/agent events → refresh | [Luồng và cache](../../extensions/catalog.md#luồng-usage-và-cache); `fetchUsage()`, `loadChatGptOauth()` trong source owner |
 | Credential adapters → saved accounts | [Persistence](../../extensions/catalog.md#account-state-và-persistence); `switchChatGptAccount()`, `removeProviderCredential()`, `readJson()` |
-| Snapshot → Aurora render | [Global object](../../extensions/catalog.md#contract-dùng-chung-với-aurora); `setGlobalUsage()` → `getChatGptUsageBadge()` trong `packages/pi-learn-extensions/extensions/aurora-ui.ts` |
+| Snapshot → Aurora render | [Global object](../../extensions/catalog.md#contract-dùng-chung-với-aurora); `setGlobalUsage()` hoặc `showOpenAIUsage()` → `getChatGptUsageBadge()` trong `packages/pi-learn-extensions/extensions/aurora-ui.ts` |
 
 Aurora là consumer tùy chọn, không là điều kiện để refresh usage; không có Aurora thì command details vẫn là đường đọc. Graph dùng reference từ [Aurora](../aurora/SPEC.md), không khai báo dependency bắt buộc giữa hai extension độc lập.
 

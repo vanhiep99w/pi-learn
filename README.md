@@ -91,7 +91,11 @@ Herdsman có lifecycle, definitions, model/auth và tools riêng; không tự k�
 
 ## ChatGPT usage status
 
-Extension hiển thị usage khi provider hiện tại là `openai-codex` hoặc `chatgpt`.
+`/chatgpt-login` cho chọn provider trên Pi hỗ trợ cả hai luồng, hoặc nhập trực tiếp `/chatgpt-login openai` hay `/chatgpt-login openai-codex`. Dùng `/model` để chọn model tương ứng. Nếu đã dùng `/login openai` → **Sign in with ChatGPT**, không cần đăng nhập lại.
+
+- `openai` (ChatGPT OAuth): Aurora hiển thị tổng token của tài khoản từ khi mở phiên hoặc reload. `/chatgpt-usage` kèm [trang hạn mức ChatGPT](https://chatgpt.com/settings/usage). Token phiên không phải % quota. API key không hiện badge này.
+- `openai-codex` hoặc `chatgpt`: xem % đã dùng và thời gian reset theo cửa sổ Codex.
+- `/chatgpt-accounts` liệt kê theo provider; chuyển và xoá chỉ trong nhóm của model hiện tại (mặc định Codex nếu đang dùng provider khác).
 
 ```txt
 /chatgpt-login

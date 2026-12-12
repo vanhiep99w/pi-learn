@@ -25,6 +25,12 @@ function account(id) {
 
 // Entirely synthetic stores and network: never open user auth/settings/sessions.
 async function fixture(t, { adapter = "runtime", accounts = [account("a"), account("b")], provider = "openai-codex" } = {}) {
+  const priorDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = ROOT + "/.pi/agent";
+  t.after(() => {
+    if (priorDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = priorDir;
+  });
   const files = new Map([
     [ACCOUNT_FILE, JSON.stringify({ activeAccountId: accounts[0]?.accountId, accounts })],
     [AUTH_FILE, JSON.stringify({ "openai-codex": accounts[0] })],
@@ -613,9 +619,10 @@ test("legacy login: resolved OAuth cannot read credentials after microtask shutd
   const lateReads = [];
   f.legacy.get = async () => {
     if (retired) lateReads.push("credential read");
-    return account("c");
+    return f.credentials.get("openai-codex");
   };
   f.legacy.login = () => {
+    f.credentials.set("openai-codex", account("c"));
     queueMicrotask(() => queueMicrotask(() => { stopped = f.stop(); retired = true; }));
     return Promise.resolve();
   };
@@ -654,4 +661,107 @@ test("cached usage cannot publish, touch captured UI, or install a widget timer 
   assert.deepEqual(lateUI, []);
   assert.deepEqual(timers, []);
   assert.deepEqual(f.staleAccesses, []);
+});
+
+function direct(id, expires = Date.now() + 3_600_000) {
+  return {
+    type: "oauth", access: "opaque-" + id, refresh: "fixture-" + id, expires,
+    clientId: "registration-" + id, scopes: ["chatgpt.tokens.use.direct"],
+  };
+}
+
+test("Astra: direct usage counts only OpenAI responses, not Codex or API keys", async (t) => {
+  const f = await fixture(t, { provider: "openai" });
+  f.ctx.model.id = "gpt-6.3-astra";
+  f.credentials.set("openai", direct("one"));
+  await f.start();
+  assert.equal(globalThis[STATUS].sessionTokens, 0);
+  const message = (provider) => f.events.get("message_end")({
+    message: { role: "assistant", provider, usage: { totalTokens: 123 } },
+  }, f.ctx);
+  await message("openai");
+  await message("openai-codex");
+  await message("openai");
+  await f.run("chatgpt-usage-refresh");
+  assert.equal(globalThis[STATUS].sessionTokens, 246);
+  const details = f.widgets.get("chatgpt-usage").join(" ");
+  assert.match(details, /246.*chatgpt.com\/settings\/usage/);
+  assert.doesNotMatch(details, /registration-|opaque-|fixture-/);
+  assert.equal(globalThis[STATUS].fiveHour, undefined);
+  f.credentials.set("openai", { type: "api_key", key: "synthetic" });
+  await f.run("chatgpt-usage");
+  assert.equal(globalThis[STATUS], undefined);
+  await f.run("chatgpt-switch");
+  await f.run("chatgpt-login");
+  assert.match(f.notifications.at(-1)[0], /API key/);
+  assert.equal(f.mutations.length, 0);
+  assert.equal(f.fetches.length, 0);
+});
+
+test("OpenAI picker and native login keep Pi's device ID, account store and refresh isolated", async (t) => {
+  const { registerHooks } = await import("node:module");
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== "@earendil-works/pi-coding-agent") return next(specifier, context);
+      const stub = 'export class SettingsManager { static create() { return { getOrCreateDeviceId: () => "fake-device", flush: async () => {} }; } }';
+      return { url: "data:text/javascript," + encodeURIComponent(stub), shortCircuit: true };
+    },
+  });
+  t.after(() => hooks.deregister());
+  const f = await fixture(t, { provider: "openai" });
+  f.credentials.set("openai", direct("one", 0));
+  const codex = f.credentials.get("openai-codex");
+  const refreshed = [];
+  f.runtime.getProvider = () => ({ auth: { oauth: { refresh: async (credential) => {
+    refreshed.push(credential.clientId);
+    return { ...direct("one"), refresh: "rotated" };
+  } } } });
+  const logins = [];
+  f.runtime.login = async (provider, method, _, options) => {
+    logins.push([provider, method, options.getDeviceId()]);
+    f.credentials.set(provider, direct("two"));
+    return direct("two");
+  };
+  await f.start();
+  await f.run("chatgpt-login");
+  assert.deepEqual(logins, [["openai", "oauth", "fake-device"]]);
+  await f.run("chatgpt-accounts");
+  const list = f.widgets.get("chatgpt-usage").join(" ");
+  assert.match(list, /openai .*openai-codex/);
+  assert.doesNotMatch(list, /registration-|opaque-/);
+  await f.run("chatgpt-switch");
+  assert.deepEqual(refreshed, ["registration-one"]);
+  assert.equal(f.credentials.get("openai").refresh, "rotated");
+  assert.deepEqual(f.credentials.get("openai").scopes, direct("one").scopes);
+  await f.run("chatgpt-switch");
+  assert.deepEqual(f.credentials.get("openai"), direct("two", f.credentials.get("openai").expires));
+  f.ui.select = async (_title, choices) => choices.includes("Có") ? "Có" : "Xoá tất cả accounts";
+  await f.run("chatgpt-delete");
+  assert.equal(f.credentials.has("openai"), false);
+  assert.equal(f.credentials.get("openai-codex"), codex);
+  assert.equal(f.store().accounts.length, 2);
+  assert.equal(f.fetches.length, 0);
+  assert.equal(globalThis[STATUS], undefined);
+});
+
+test("model change invalidates a pending Codex usage request before direct usage appears", async (t) => {
+  const f = await fixture(t);
+  const fetching = deferred(), done = deferred();
+  t.mock.method(globalThis, "fetch", async () => {
+    fetching.resolve();
+    await done.promise;
+    return { ok: true, json: async () => ({ rate_limit: { primary_window: { used_percent: 88 } } }) };
+  });
+  const pending = f.start();
+  await fetching.promise;
+  f.ctx.model.provider = "openai";
+  f.credentials.set("openai", direct("one"));
+  await f.events.get("model_select")({}, f.ctx);
+  done.resolve();
+  await pending;
+  assert.equal(globalThis[STATUS].sessionTokens, 0);
+  assert.equal(globalThis[STATUS].fiveHour, undefined);
+  f.ctx.model.provider = "another";
+  await f.events.get("model_select")({}, f.ctx);
+  assert.equal(globalThis[STATUS], undefined);
 });
