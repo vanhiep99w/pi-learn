@@ -412,7 +412,8 @@ class AuroraEditor extends CustomEditor {
     if (width < 20) return t.fg(bc, "─".repeat(width));
 
     // ChatGPT subscription usage is supplied by the usage-status extension.
-    const usage = getChatGptUsageBadge(t);
+    let usage = getChatGptUsageBadge(t);
+    if (usage && visibleWidth(usage.raw) + 4 > width) usage = getChatGptUsageBadge(t, true);
     const usageWidth = usage ? visibleWidth(usage.raw) : 0;
     if (!usage || usageWidth + 4 > width) {
       return t.fg(bc, "─".repeat(width));
@@ -512,30 +513,25 @@ type ChatGptUsageWindow = {
 
 type ChatGptUsageStatus = {
   username?: string;
-  sessionTokens?: number;
   fiveHour?: ChatGptUsageWindow;
   weekly?: ChatGptUsageWindow;
   stale?: boolean;
   updatedAt: number;
 };
 
-function getChatGptUsageBadge(t: any): { raw: string; styled: string } | undefined {
+function getChatGptUsageBadge(t: any, compact = false): { raw: string; styled: string } | undefined {
   const status = (globalThis as any).__piChatGptUsageStatus as ChatGptUsageStatus | undefined;
   if (!status) return;
 
-  const title = status.sessionTokens === undefined ? "Codex" : "ChatGPT";
+  const title = "ChatGPT";
   const chunks: { raw: string; styled: string }[] = [
     { raw: title, styled: t.fg("accent", title) },
   ];
 
   const user = compactUsername(status.username, 10);
-  if (user) chunks.push({ raw: user, styled: t.fg("muted", user) });
-  if (status.sessionTokens !== undefined) {
-    const tokens = `Phiên: ${status.sessionTokens.toLocaleString("en-US")} tokens`;
-    chunks.push({ raw: tokens, styled: t.fg("muted", tokens) });
-  }
-  if (status.fiveHour) chunks.push(formatUsageWindowBadge(t, status.fiveHour, "5h"));
-  if (status.weekly) chunks.push(formatUsageWindowBadge(t, status.weekly, "wk"));
+  if (user && !compact) chunks.push({ raw: user, styled: t.fg("muted", user) });
+  if (status.fiveHour) chunks.push(formatUsageWindowBadge(t, status.fiveHour, "5h", compact));
+  if (status.weekly) chunks.push(formatUsageWindowBadge(t, status.weekly, "wk", compact));
   if (status.stale) chunks.push({ raw: "cached", styled: t.fg("warning", "cached") });
 
   return {
@@ -544,10 +540,10 @@ function getChatGptUsageBadge(t: any): { raw: string; styled: string } | undefin
   };
 }
 
-function formatUsageWindowBadge(t: any, window: ChatGptUsageWindow, fallbackLabel: string) {
+function formatUsageWindowBadge(t: any, window: ChatGptUsageWindow, fallbackLabel: string, compact: boolean) {
   const label = window.label === "weekly" ? "week" : (window.label || fallbackLabel);
   const color = window.remaining <= 5 ? "error" : window.remaining <= 25 ? "warning" : "success";
-  const reset = formatCompactReset(window.resetAt);
+  const reset = compact ? undefined : formatCompactReset(window.resetAt);
   const raw = `${label}: ${window.used}% used${reset ? `, reset ${reset}` : ""}`;
   const styled =
     t.fg("muted", `${label}: `) +

@@ -93,8 +93,9 @@ Herdsman có lifecycle, definitions, model/auth và tools riêng; không tự k�
 
 `/chatgpt-login` cho chọn provider trên Pi hỗ trợ cả hai luồng, hoặc nhập trực tiếp `/chatgpt-login openai` hay `/chatgpt-login openai-codex`. Dùng `/model` để chọn model tương ứng. Nếu đã dùng `/login openai` → **Sign in with ChatGPT**, không cần đăng nhập lại.
 
-- `openai` (ChatGPT OAuth): Aurora hiển thị tổng token của tài khoản từ khi mở phiên hoặc reload. `/chatgpt-usage` kèm [trang hạn mức ChatGPT](https://chatgpt.com/settings/usage). Token phiên không phải % quota. API key không hiện badge này.
-- `openai-codex` hoặc `chatgpt`: xem % đã dùng và thời gian reset theo cửa sổ Codex.
+- Aurora hiển thị **ChatGPT · 5h · week** theo số liệu Codex (nếu có), không đếm token phiên. API key không có badge này.
+- Với `openai` (ví dụ Astra), giữ nguyên model và đăng nhập thêm `/chatgpt-login openai-codex` **cùng tài khoản và workspace**. Chạy `/chatgpt-usage` và xác nhận nếu Pi không đối chiếu được ID. Liên kết chỉ áp dụng cho cặp tài khoản đó; dùng `/chatgpt-usage unlink` để bỏ xác nhận.
+- Đây là hạn mức Codex, không phải giới hạn riêng của ứng dụng. Xem [ChatGPT Usage](https://chatgpt.com/settings/usage) để kiểm tra giới hạn của app.
 - `/chatgpt-accounts` liệt kê theo provider; chuyển và xoá chỉ trong nhóm của model hiện tại (mặc định Codex nếu đang dùng provider khác).
 
 ```txt

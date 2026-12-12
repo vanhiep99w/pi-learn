@@ -19,8 +19,8 @@ Ownership toàn bộ ở `packages/pi-learn-extensions/extensions/chatgpt-usage-
 | Command | Tác dụng |
 |---|---|
 | `/chatgpt-login` | Chọn OpenAI/Codex hoặc truyền `openai` hay `openai-codex`; lưu và kích hoạt account |
-| `/chatgpt-usage` | Hiện details, cho phép ready cache dưới 60 giây |
-| `/chatgpt-usage-refresh` | Codex: force fetch; OpenAI: cập nhật thông tin phiên |
+| `/chatgpt-usage` | Hiện details; OpenAI hỏi xác nhận cặp nếu thiếu ID; tham số `unlink` bỏ liên kết thủ công |
+| `/chatgpt-usage-refresh` | Force fetch quota, không dùng ready cache |
 | `/chatgpt-accounts` | Import OAuth hiện tại và liệt kê theo provider |
 | `/chatgpt-switch` | Chuyển vòng sang account tiếp theo; không có picker |
 | `/chatgpt-delete` | Picker + xác nhận xóa một hoặc tất cả |
@@ -32,8 +32,8 @@ Các command cần `ctx.hasUI`, không tự đổi model. Switch/delete/alias t�
 
 `session_start`, `model_select` và `agent_end` cập nhật theo provider. Đổi nhóm huỷ usage pending và bỏ cache/badge cũ. Provider khác không hiện usage.
 
-- `openai`: chỉ khi OAuth trực tiếp. `message_end` cộng `usage.totalTokens` của assistant OpenAI theo đăng ký OAuth, từ lúc mở phiên/reload. Không đọc lại lịch sử, không đổi token ra % quota, không gửi token OAuth trực tiếp tới Codex. Details dẫn tới [ChatGPT Usage](https://chatgpt.com/settings/usage) để xem hạn mức thật, kể cả giới hạn riêng của app.
-- `openai-codex` hoặc `chatgpt`: refresh khi chọn model, hết lượt và theo interval 60 giây. Các mô tả network/cache bên dưới áp dụng cho luồng này.
+- `openai`: chỉ hiển thị quota của OAuth `openai-codex` đang hoạt động trong Pi. Nếu có ChatGPT account ID thì phải khớp, không so email hay organization ID. Nếu thiếu, chỉ hỏi khi chạy lệnh xem usage. Xác nhận lưu `linkedCodexId` trên bản ghi OAuth OpenAI của extension. Cache và request gắn với cặp đăng ký OpenAI + account Codex. Đổi cặp, huỷ liên kết hoặc dùng API key thì bỏ số liệu cũ. Không tự đổi model, không dùng OpenCode fallback, không gửi token OpenAI trực tiếp sang Codex. Khi Codex hết hạn, đợi event/command có runtime Pi để refresh. [ChatGPT Usage](https://chatgpt.com/settings/usage) hiển thị cả giới hạn riêng của app.
+- Cả hai nhóm refresh khi chọn model, hết lượt và theo interval 60 giây nếu đang hiển thị. Riêng khi dùng trực tiếp `openai-codex` hoặc alias `chatgpt`, giữ thứ tự fallback dưới đây.
 
 `loadChatGptOauth()` tìm lần lượt OAuth openai-codex trong Pi store, chatgpt trong Pi store, rồi openai trong OpenCode store. Token sắp hết hạn trong 30 giây được refresh bằng POST `https://auth.openai.com/oauth/token`, persist về store nguồn; usage GET `https://chatgpt.com/backend-api/wham/usage` gửi Bearer và `ChatGPT-Account-Id` nếu có.
 
@@ -61,12 +61,11 @@ Ghi file extension dùng lock `.lock` exclusive `wx`, tối đa 100 lần thử 
 
 ### Contract dùng chung với Aurora
 
-Producer `setGlobalUsage()` (Codex) hoặc `showOpenAIUsage()` (OpenAI) ghi `globalThis.__piChatGptUsageStatus`:
+Producer `setGlobalUsage()` cho cả hai nhóm ghi `globalThis.__piChatGptUsageStatus`:
 
 | Field | Contract |
 |---|---|
 | username | Optional; chỉ tên hiển thị, không token |
-| sessionTokens | Chỉ OpenAI: token Pi ghi nhận trong phiên theo đăng ký, không kèm window Codex |
 | fiveHour, weekly | Optional window: label, used, remaining, resetAt |
 | stale | true khi đang hiện snapshot sau fetch error |
 | updatedAt | snapshot fetchedAt, mili giây |
@@ -89,7 +88,7 @@ Ownership `packages/pi-learn-extensions/extensions/aurora-ui.ts`: editor/footer,
 
 `session_start` có hasUI guard: banner ẩn sau 5 giây, render tên/màu theme hiện tại qua component factory (không cache ANSI, cắt theo visible width), cleanup session cũng xóa banner; cài AuroraEditor (extends CustomEditor), footer, fetch Git status ngay và mỗi 2,5 giây. Footer subscribe branch change để refresh/render. `session_shutdown` chạy cleanup callbacks để dọn timers/banner; subscription branch được dọn trong footer `dispose()`, phụ thuộc host gọi disposal. Dispose cũng dọn timers, unregister cleanup; disposed flag ngăn render muộn. `refreshingGitStats` ngăn fetch overlap; không abort git request đang chạy.
 
-Editor giữ content/autocomplete từ super.render(), thay viền trên/dưới, không viền dọc/góc, tối thiểu ba dòng content. Terminal fullscreen chuyển viền dưới sang hàng footer đã dành sẵn; mode khác vẽ dưới editor. Footer chỉ hiển thị extension statuses (bao gồm Wiki status). Width dùng visibleWidth để fit badges; width <20 chỉ còn rail, ưu tiên bỏ cwd khi chật; usage badge quá dài bị ẩn toàn bộ.
+Editor giữ content/autocomplete từ super.render(), thay viền trên/dưới, không viền dọc/góc, tối thiểu ba dòng content. Terminal fullscreen chuyển viền dưới sang hàng footer đã dành sẵn; mode khác vẽ dưới editor. Footer chỉ hiển thị extension statuses (bao gồm Wiki status). Width dùng visibleWidth để fit badges; width <20 chỉ còn rail, ưu tiên bỏ cwd khi chật; usage badge quá dài bỏ tên và reset, nếu vẫn không vừa thì ẩn.
 
 Đây là integration phụ thuộc layout `CustomEditor.render()` (tìm dòng rail bằng regex), `tui.mode` và footer APIs của host; cần kiểm tra khi nâng Pi, không chỉ test theme JSON. Theme fallback trả plain text khi ctx không còn hợp lệ.
 

@@ -186,16 +186,24 @@ test("Aurora registers the two promoted navigation features once without registe
   assert.equal(output.mock.callCount(),2);
 });
 
-test("ChatGPT session tokens and Codex quota render as different metrics", async (t) => {
+test("ChatGPT and Codex share the original quota badge on both borders", async (t) => {
   const f = fixture(t);
   t.after(() => { delete globalThis.__piChatGptUsageStatus; });
   await f.events.get("session_start")({}, f.ctx);
   const editor = f.ui.editor({ mode: "regular" }, f.ui.theme, {});
-  globalThis.__piChatGptUsageStatus = { username: "a@example.invalid", sessionTokens: 12345 };
-  const direct = editor.render(80).at(-1);
-  assert.match(direct, /ChatGPT.*Phiên: 12,345 tokens/);
-  assert.doesNotMatch(direct, /%|reset/);
-  assert.equal(visibleWidth(direct), 80);
-  globalThis.__piChatGptUsageStatus = { fiveHour: { label: "5h", used: 23, remaining: 77 } };
-  assert.match(editor.renderFooterBorder(80), /Codex.*5h: .*23% used/);
+  globalThis.__piChatGptUsageStatus = {
+    username: "a@example.invalid",
+    fiveHour: { label: "5h", used: 23, remaining: 77 },
+    weekly: { label: "weekly", used: 46, remaining: 54 },
+  };
+  for (const line of [editor.render(80).at(-1), editor.renderFooterBorder(80)]) {
+    assert.match(line, /ChatGPT.*5h: .*23% used.*week: .*46% used/);
+    assert.doesNotMatch(line, /Phiên:|tokens/);
+    assert.equal(visibleWidth(line), 80);
+  }
+  globalThis.__piChatGptUsageStatus.fiveHour.resetAt = Date.now() / 1000 + 7200;
+  const compact = editor.renderFooterBorder(52);
+  assert.match(compact, /ChatGPT.*5h: .*23% used.*week: .*46% used/);
+  assert.doesNotMatch(compact, /reset/);
+  assert.equal(visibleWidth(compact), 52);
 });

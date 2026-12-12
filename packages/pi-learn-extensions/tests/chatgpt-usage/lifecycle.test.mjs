@@ -670,24 +670,18 @@ function direct(id, expires = Date.now() + 3_600_000) {
   };
 }
 
-test("Astra: direct usage counts only OpenAI responses, not Codex or API keys", async (t) => {
+test("Astra: no Codex fallback for missing login, rejected link or API key", async (t) => {
   const f = await fixture(t, { provider: "openai" });
   f.ctx.model.id = "gpt-6.3-astra";
   f.credentials.set("openai", direct("one"));
   await f.start();
-  assert.equal(globalThis[STATUS].sessionTokens, 0);
-  const message = (provider) => f.events.get("message_end")({
-    message: { role: "assistant", provider, usage: { totalTokens: 123 } },
-  }, f.ctx);
-  await message("openai");
-  await message("openai-codex");
-  await message("openai");
+  assert.equal(globalThis[STATUS], undefined);
+  await f.run("chatgpt-usage");
+  assert.match(f.notifications.at(-1)[0], /Chưa liên kết/);
+  f.credentials.delete("openai-codex");
   await f.run("chatgpt-usage-refresh");
-  assert.equal(globalThis[STATUS].sessionTokens, 246);
-  const details = f.widgets.get("chatgpt-usage").join(" ");
-  assert.match(details, /246.*chatgpt.com\/settings\/usage/);
-  assert.doesNotMatch(details, /registration-|opaque-|fixture-/);
-  assert.equal(globalThis[STATUS].fiveHour, undefined);
+  assert.match(f.notifications.at(-1)[0], /chatgpt-login openai-codex/);
+  assert.equal(globalThis[STATUS], undefined);
   f.credentials.set("openai", { type: "api_key", key: "synthetic" });
   await f.run("chatgpt-usage");
   assert.equal(globalThis[STATUS], undefined);
@@ -759,9 +753,125 @@ test("model change invalidates a pending Codex usage request before direct usage
   await f.events.get("model_select")({}, f.ctx);
   done.resolve();
   await pending;
-  assert.equal(globalThis[STATUS].sessionTokens, 0);
-  assert.equal(globalThis[STATUS].fiveHour, undefined);
+  assert.equal(globalThis[STATUS], undefined);
   f.ctx.model.provider = "another";
   await f.events.get("model_select")({}, f.ctx);
   assert.equal(globalThis[STATUS], undefined);
+});
+
+test("Astra: confirm once, fetch both windows with only Codex OAuth, persist, unlink", async (t) => {
+  const f = await fixture(t, { provider: "openai" });
+  const active = direct("one");
+  f.credentials.set("openai", active);
+  let dialogs = 0, calls = 0;
+  f.ui.select = async (_prompt, options) => { dialogs++; return options[1]; };
+  globalThis.fetch = async (url, { headers }) => {
+    calls++;
+    assert.equal(url, "https://chatgpt.com/backend-api/wham/usage");
+    assert.equal(headers.get("Authorization"), "Bearer fixture-access-a");
+    assert.equal(headers.get("ChatGPT-Account-Id"), "a");
+    return { ok: true, json: async () => ({ rate_limit: {
+      primary_window: { used_percent: 27, limit_window_seconds: 18000, reset_at: 1900000000 },
+      secondary_window: { used_percent: 73, limit_window_seconds: 604800, reset_at: 1900100000 },
+    } }) };
+  };
+  await f.start();
+  assert.equal(dialogs, 0);
+  assert.equal(calls, 0);
+  await f.run("chatgpt-usage");
+  assert.equal(globalThis[STATUS].fiveHour.used, 27);
+  assert.equal(globalThis[STATUS].weekly.used, 73);
+  assert.equal(globalThis[STATUS].weekly.resetAt, 1900100000);
+  const details = f.widgets.get("chatgpt-usage").join(" ");
+  assert.match(details, /Nguồn: Codex.*5h usage: 27%.*weekly usage: 73%/);
+  assert.doesNotMatch(details, /registration-|opaque-|fixture-|Phiên:/);
+  await f.run("chatgpt-usage");
+  assert.equal(calls, 1);
+  await f.run("chatgpt-usage-refresh");
+  assert.equal(calls, 2);
+  assert.equal(dialogs, 1);
+  await f.run("chatgpt-accounts");
+  await f.stop();
+  const next = f.spawn();
+  await next.start();
+  assert.equal(globalThis[STATUS].weekly.used, 73);
+  assert.equal(calls, 3);
+  await next.commands.get("chatgpt-usage")("unlink", next.ctx);
+  assert.equal(globalThis[STATUS], undefined);
+  await next.events.get("agent_end")({}, next.ctx);
+  assert.equal(calls, 3);
+  assert.equal(f.credentials.get("openai"), active);
+  assert.deepEqual(f.mutations, []);
+});
+
+test("Astra: automatic match uses ChatGPT account id, refuses known mismatch and invalidates pending quota", async (t) => {
+  const f = await fixture(t, { provider: "openai" });
+  const payload = Buffer.from(JSON.stringify({ chatgpt_account_id: "a" })).toString("base64url");
+  f.credentials.set("openai", { ...direct("one"), access: "x." + payload + ".x" });
+  f.ui.select = async () => assert.fail("must not prompt");
+  await f.start();
+  assert.equal(globalThis[STATUS].fiveHour.used, 23);
+  const started = deferred(), finish = deferred();
+  globalThis.fetch = async () => {
+    started.resolve();
+    await finish.promise;
+    return { ok: true, json: async () => ({ rate_limit: { primary_window: { used_percent: 88 } } }) };
+  };
+  const pending = f.run("chatgpt-usage-refresh");
+  await started.promise;
+  f.credentials.set("openai-codex", account("b"));
+  await f.run("chatgpt-usage");
+  assert.match(f.notifications.at(-1)[0], /khác tài khoản/);
+  finish.resolve();
+  await pending;
+  assert.equal(globalThis[STATUS], undefined);
+});
+
+test("Astra: a confirmed pair does not follow another OpenAI or Codex account", async (t) => {
+  const f = await fixture(t, { provider: "openai" });
+  f.credentials.set("openai", direct("one"));
+  f.ui.select = async (_, choices) => choices[1];
+  await f.start();
+  await f.run("chatgpt-usage");
+  assert.equal(globalThis[STATUS].fiveHour.used, 23);
+  f.credentials.set("openai", direct("two"));
+  await f.events.get("agent_end")({}, f.ctx);
+  assert.equal(globalThis[STATUS], undefined);
+  f.credentials.set("openai", direct("one"));
+  f.credentials.set("openai-codex", account("b"));
+  await f.events.get("agent_end")({}, f.ctx);
+  assert.equal(globalThis[STATUS], undefined);
+  assert.equal(f.fetches.length, 1);
+});
+
+test("Astra: expired linked Codex OAuth refreshes via Pi without replacing OpenAI", async (t) => {
+  const f = await fixture(t, { provider: "openai" });
+  const active = direct("one");
+  f.credentials.set("openai", active);
+  f.credentials.set("openai-codex", { ...account("a"), expires: 0 });
+  f.ui.select = async (_, choices) => choices[1];
+  f.runtime.getAuth = async (provider) => {
+    assert.equal(provider, "openai-codex");
+    f.credentials.set(provider, { ...account("a"), access: "rotated" });
+  };
+  await f.start();
+  await f.run("chatgpt-usage");
+  assert.equal(f.fetches[0].options.headers.get("Authorization"), "Bearer rotated");
+  assert.equal(f.credentials.get("openai"), active);
+});
+
+test("Astra: shutdown during confirmation cannot save a link or fetch quota", async (t) => {
+  const f = await fixture(t, { provider: "openai" });
+  f.credentials.set("openai", direct("one"));
+  const entered = deferred(), response = deferred();
+  f.ui.select = async () => { entered.resolve(); return response.promise; };
+  await f.start();
+  const pending = f.run("chatgpt-usage");
+  await entered.promise;
+  await f.stop();
+  response.resolve("Có, liên kết quota");
+  await pending;
+  assert.equal(f.fetches.length, 0);
+  assert.equal(f.files.has(ROOT + "/.pi/agent/chatgpt-openai-accounts.json"), false);
+  assert.deepEqual(f.staleAccesses, []);
 });
